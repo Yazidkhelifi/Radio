@@ -1,0 +1,840 @@
+// -----------------------------------------------------------------------------
+//  EFR32ZG23 (ancienne API RAIL) - 3 modes, 868 MHz, canal 0, bascule par
+//  BTN0/BTN1
+//    1) MODE_RX : sleep 60 ms -> ecoute preambule 5 ms -> si preambule detecte
+//    :
+//                 reste allume 80 ms max pour le sync -> trame -> LED -> sleep
+//    2) MODE_TX : 1 trame / 500 ms, radio idle (MCU EM2) entre deux
+//    3) MODE_CW : porteuse pure, puissance max
+// -----------------------------------------------------------------------------
+#include "app_process.h"
+#include "app_assert.h"
+#include "app_log.h"
+#include "rail.h"
+#include "simple_rail_assistance.h"
+#include "sl_component_catalog.h"
+#include "sl_flex_rail_channel_selector.h"
+#include "sl_flex_rail_config.h"
+#include "sl_flex_rail_package_assistant.h"
+#include "sl_power_manager.h"
+#include "sl_simple_button_instances.h"
+#include "sl_simple_led_instances.h"
+#include "sl_sleeptimer.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#if defined(SL_CATALOG_KERNEL_PRESENT)
+#include "app_task_init.h"
+#endif
+
+#include "cmsis_compiler.h"
+#include "rail_types.h"
+
+#define CW_ON_MS (105U)
+#define CW_SLEEP_MS (60U)
+
+#define FRAME_LEN (7U)
+#define TX_PAYLOAD_LENGTH (FRAME_LEN)
+#define CHANNEL_868 (0U)
+#define BTN_DEBOUNCE_MS (200U)
+#define STATS_PERIOD_MS (30000U)
+#define TX_PERIOD_MS (500U)
+#define EXPECTED_FRAME_PERIOD_MS (500U)
+
+#define RX_DC_SLEEP_MS (60U)
+#define RX_DC_PREAMBLE_WIN_US (2000U) // en us
+#define RX_DC_PREAMBLE_WIN_MS (3U)    // ms
+#define RX_DC_SYNC_WIN_MS (80U)
+#define RX_DC_RX_GUARD_MS (50U)
+
+typedef enum { MODE_RX = 0, MODE_TX, MODE_CW, MODE_COUNT } app_mode_t;
+
+typedef enum {
+  DC_OFF = 0,
+  DC_SLEEP,
+  DC_PREAMBLE_SEARCH,
+  DC_SYNC_SEARCH,
+  DC_RECEIVING
+} dc_state_t;
+
+typedef enum {
+  S_PACKET_RECEIVED,
+  S_PACKET_SENT,
+  S_RX_PACKET_ERROR,
+  S_TX_PACKET_ERROR,
+  S_CALIBRATION_ERROR,
+  S_IDLE,
+} state_t;
+
+volatile bool tx_requested = false;
+volatile bool rx_requested = true;
+
+static volatile state_t state = S_IDLE;
+static volatile uint8_t mode = MODE_RX;
+static volatile bool mode_changed = true;
+
+static volatile uint64_t error_code = 0;
+static volatile uint64_t last_rx_error_events = 0;
+static volatile uint64_t last_tx_error_events = 0;
+static volatile RAIL_Status_t calibration_status = 0;
+
+static __ALIGNED(
+    RAIL_FIFO_ALIGNMENT) uint8_t rx_fifo[SL_FLEX_RAIL_RX_FIFO_SIZE];
+static __ALIGNED(
+    RAIL_FIFO_ALIGNMENT) uint8_t tx_fifo[SL_FLEX_RAIL_TX_FIFO_SIZE];
+
+static uint8_t out_packet[TX_PAYLOAD_LENGTH] = {0x4F, 0xFF, 0xFF, 0xFB,
+                                                0x80, 0x24, 0x22};
+
+static bool cw_phase_on = false;
+
+static volatile bool packet_recieved = false;
+static volatile bool packet_sent = false;
+static volatile bool rx_error = false;
+static volatile bool tx_error = false;
+static volatile bool cal_error = false;
+static volatile bool stats_report_due = false;
+
+static sl_sleeptimer_timer_handle_t stats_timer;
+static sl_sleeptimer_timer_handle_t btn_timer;
+static sl_sleeptimer_timer_handle_t tx_timer;
+static sl_sleeptimer_timer_handle_t dc_timer;
+static volatile bool btn_debounce_active = false;
+
+// Duty cycle
+static volatile dc_state_t dc_state = DC_OFF;
+static volatile bool dc_timer_expired = false;
+static volatile bool dc_preamble_seen = false;
+static volatile bool dc_sync_seen = false;
+static volatile bool dc_rx_done = false;
+static volatile bool rx_preamble_log_pending = false;
+static volatile bool rx_sync_log_pending = false;
+
+static volatile bool cyc_pre = false; // latched per DC cycle
+static volatile bool cyc_sync = false;
+static volatile uint32_t stat_cnt_pre = 0;
+static volatile uint32_t stat_cnt_pre_sync = 0;
+static uint32_t stat_cnt_pre_sync_payload = 0;
+
+#if defined(SL_CATALOG_POWER_MANAGER_PRESENT)
+static bool dc_em2_requirement_active;
+
+static void dc_set_em2_requirement(bool enable) {
+  if (enable == dc_em2_requirement_active) {
+    return;
+  }
+
+  if (enable) {
+    sl_power_manager_add_em_requirement(SL_POWER_MANAGER_EM2);
+  } else {
+    sl_power_manager_remove_em_requirement(SL_POWER_MANAGER_EM2);
+  }
+
+  dc_em2_requirement_active = enable;
+}
+#else
+static void dc_set_em2_requirement(bool enable) { (void)enable; }
+#endif
+
+// Puissance
+static bool cw_active = false;
+static bool default_power_saved = false;
+static RAIL_TxPower_t default_tx_power = 0;
+
+// Stats
+static uint64_t session_start_ms = 0;
+static uint64_t last_tx_ms = 0;
+static volatile uint32_t stat_rx_paquets_recus = 0;
+static volatile uint32_t stat_rx_preamble_detect = 0;
+static volatile uint32_t stat_rx_sync_detect = 0;
+static volatile uint32_t stat_rx_preamble_lost = 0;
+static volatile uint32_t stat_rx_timeout = 0;
+static volatile uint32_t stat_erreurs_sync_bits = 0;
+static volatile uint32_t stat_erreurs_fifo = 0;
+static volatile uint32_t stat_erreurs_filtrage = 0;
+static volatile uint32_t stat_erreurs_abort = 0;
+static volatile uint32_t stat_erreurs_rx_autres = 0;
+static volatile uint32_t stat_tx_ok = 0;
+static volatile uint32_t stat_tx_erreurs = 0;
+static volatile uint32_t stat_cal_demandes = 0;
+static volatile uint32_t stat_erreurs_calibration = 0;
+static uint32_t stat_frames_valides = 0;
+static uint32_t stat_frames_taille_ko = 0;
+static uint32_t stat_frames_sans_commande = 0;
+static uint32_t stat_erreurs_release_rx = 0;
+static uint32_t stat_dc_wakeups = 0;
+static uint32_t stat_dc_preamble_hits = 0;
+static uint32_t stat_dc_preamble_miss = 0;
+static uint32_t stat_dc_sync_timeouts = 0;
+
+static void apply_mode(RAIL_Handle_t rail_handle, uint8_t new_mode);
+static void rx_dc_process(RAIL_Handle_t rail_handle);
+
+static uint64_t get_uptime_ms(void) {
+  uint64_t ms = 0;
+  sl_sleeptimer_tick64_to_ms(sl_sleeptimer_get_tick_count64(), &ms);
+  return ms;
+}
+
+static void notify_app(void) {
+#if defined(SL_CATALOG_KERNEL_PRESENT)
+  app_task_notify();
+#endif
+}
+
+// ------------------------------ Timers ---------------------------------------
+static void stats_report_callback(sl_sleeptimer_timer_handle_t *handle,
+                                  void *data) {
+  (void)handle;
+  (void)data;
+  stats_report_due = true;
+  notify_app();
+}
+
+void stats_timer_init(void) {
+  sl_sleeptimer_start_periodic_timer_ms(&stats_timer, STATS_PERIOD_MS,
+                                        stats_report_callback, NULL, 0, 0);
+}
+
+static void btn_timer_callback(sl_sleeptimer_timer_handle_t *handle,
+                               void *data) {
+  (void)handle;
+  (void)data;
+  btn_debounce_active = false;
+}
+
+static void tx_timer_callback(sl_sleeptimer_timer_handle_t *handle,
+                              void *data) {
+  (void)handle;
+  (void)data;
+  tx_requested = true;
+  notify_app();
+}
+
+static void dc_timer_callback(sl_sleeptimer_timer_handle_t *handle,
+                              void *data) {
+  (void)handle;
+  (void)data;
+  dc_timer_expired = true;
+  notify_app();
+}
+static void dc_arm_timer_us(uint32_t us) {
+  uint32_t frequency = sl_sleeptimer_get_timer_frequency();
+  uint64_t ticks64 = ((uint64_t)frequency * us + 999999ULL) / 1000000ULL;
+
+  if (frequency == 0U || ticks64 == 0U || ticks64 > UINT32_MAX) {
+    app_log_error("Invalid DC timer duration\n");
+    return;
+  }
+
+  sl_sleeptimer_stop_timer(&dc_timer);
+  dc_timer_expired = false;
+
+  sl_status_t st = sl_sleeptimer_start_timer(&dc_timer, (uint32_t)ticks64,
+                                             dc_timer_callback, NULL, 0, 0);
+  if (st != SL_STATUS_OK) {
+    app_log_error("dc timer start failed: 0x%lX\n", (unsigned long)st);
+  }
+}
+
+static void dc_arm_timer(uint32_t ms) {
+  sl_sleeptimer_stop_timer(&dc_timer);
+  dc_timer_expired = false;
+  sl_status_t st = sl_sleeptimer_start_timer_ms(&dc_timer, ms,
+                                                dc_timer_callback, NULL, 0, 0);
+  if (st != SL_STATUS_OK) {
+    app_log_error("dc timer start failed: 0x%lX\n", (unsigned long)st);
+  }
+}
+static void cw_dc_off(RAIL_Handle_t h) {
+  if (cw_active) {
+    RAIL_StopTxStream(h);
+    cw_active = false;
+  }
+  RAIL_Idle(h, RAIL_IDLE_ABORT, true);
+  dc_set_em2_requirement(true); // MCU can go to EM2
+  cw_phase_on = false;
+  dc_arm_timer(CW_SLEEP_MS);
+}
+
+static void cw_dc_on(RAIL_Handle_t h) {
+  dc_set_em2_requirement(false);
+  RAIL_Status_t st =
+      RAIL_StartTxStream(h, CHANNEL_868, RAIL_STREAM_CARRIER_WAVE);
+  if (st != RAIL_STATUS_NO_ERROR) {
+    app_log_error("RAIL_StartTxStream() result:%d\n", (int)st);
+  } else {
+    cw_active = true;
+  }
+  cw_phase_on = true;
+  dc_arm_timer(CW_ON_MS);
+}
+static void cw_dc_process(RAIL_Handle_t h) {
+  if (mode != MODE_CW || !dc_timer_expired)
+    return;
+  dc_timer_expired = false;
+  if (cw_phase_on)
+    cw_dc_off(h);
+  else
+    cw_dc_on(h);
+}
+static void log_ratio(const char *label, uint32_t n, uint32_t expected) {
+  uint32_t r =
+      (expected > 0) ? (uint32_t)(((uint64_t)n * 100000ULL) / expected) : 0;
+  app_log_info("%s: %lu / %lu (%lu.%03lu%%)\n", label, (unsigned long)n,
+               (unsigned long)expected, (unsigned long)(r / 1000U),
+               (unsigned long)(r % 1000U));
+}
+
+// ------------------------------ Stats ----------------------------------------
+static void print_stats(void) {
+  uint64_t elapsed_ms = get_uptime_ms() - session_start_ms;
+  uint32_t up_s = (uint32_t)(elapsed_ms / 1000ULL);
+
+  if (mode == MODE_RX) {
+    uint32_t attendues = (uint32_t)(elapsed_ms / EXPECTED_FRAME_PERIOD_MS) + 1U;
+    uint32_t taux = 0;
+    if (attendues > 0) {
+      taux =
+          (uint32_t)(((uint64_t)stat_frames_valides * 100000ULL) / attendues);
+      if (taux > 200000U)
+        taux = 200000U;
+    }
+    app_log_info("\n=== STATS RX [%lu s] ===\n", (unsigned long)up_s);
+    app_log_info("Rx: Attendues( %u ms): %lu | Valides:%lu (%lu.%03lu%%) "
+                 "PaquetsRecus:%lu | "
+                 "TailleKO:%lu SansCmd:%lu\n",
+                 (unsigned)EXPECTED_FRAME_PERIOD_MS, (unsigned long)attendues,
+                 (unsigned long)stat_frames_valides,
+                 (unsigned long)(taux / 1000U), (unsigned long)(taux % 1000U),
+                 (unsigned long)stat_rx_paquets_recus,
+                 (unsigned long)stat_frames_taille_ko,
+                 (unsigned long)stat_frames_sans_commande);
+
+    log_ratio("Preamble/attendues", stat_cnt_pre, attendues);
+    log_ratio("Pre+Sync/attendues", stat_cnt_pre_sync, attendues);
+    log_ratio("Pre+Sync+Payload/attendues", stat_cnt_pre_sync_payload,
+              attendues);
+    /*app_log_info(
+        "RXerr: FrameErr:%lu FIFO:%lu Filtrage:%lu Abort:%lu Autres:%lu "
+        "Release:%lu\n",
+        (unsigned long)stat_erreurs_sync_bits, (unsigned long)stat_erreurs_fifo,
+        (unsigned long)stat_erreurs_filtrage, (unsigned long)stat_erreurs_abort,
+        (unsigned long)stat_erreurs_rx_autres,
+        (unsigned long)stat_erreurs_release_rx);*/
+
+    app_log_info("RXdet: Preambule(fenetre recherche):%lu Sync:%lu "
+                 "PreambuleLost:%lu Timeout_RAIL:%lu\n",
+                 (unsigned long)stat_rx_preamble_detect,
+                 (unsigned long)stat_rx_sync_detect,
+                 (unsigned long)stat_rx_preamble_lost,
+                 (unsigned long)stat_rx_timeout);
+    app_log_info(
+        "DC (cycles): wake:%lu pre_hit:%lu pre_miss:%lu sync_timeout_DC:%lu "
+        "(sleep %u / pre %u / sync %u ms)\n",
+        (unsigned long)stat_dc_wakeups, (unsigned long)stat_dc_preamble_hits,
+        (unsigned long)stat_dc_preamble_miss,
+        (unsigned long)stat_dc_sync_timeouts, (unsigned)RX_DC_SLEEP_MS,
+        (unsigned)RX_DC_PREAMBLE_WIN_MS, (unsigned)RX_DC_SYNC_WIN_MS);
+
+    /*app_log_info("CAL : Demandes:%lu Erreurs:%lu\n",
+                 (unsigned long)stat_cal_demandes,
+                 (unsigned long)stat_erreurs_calibration);*/
+  } else if (mode == MODE_TX) {
+    app_log_info(
+        "\n=== STATS TX [%lu s] === envoyes:%lu erreurs:%lu attendus:%lu\n",
+        (unsigned long)up_s, (unsigned long)stat_tx_ok,
+        (unsigned long)stat_tx_erreurs,
+        (unsigned long)(((uint64_t)up_s * 1000ULL) / TX_PERIOD_MS) + 1UL);
+  } else {
+    app_log_info("\n=== CW actif depuis %lu s ===\n", (unsigned long)up_s);
+  }
+}
+
+static void printf_packet(RAIL_Handle_t rail_handle,
+                          RAIL_RxPacketHandle_t rx_packet_handle,
+                          const uint8_t *frame, uint16_t length) {
+#if defined(SL_CATALOG_APP_LOG_PRESENT)
+  if (frame == NULL || length == 0) {
+    app_log_error("trame vide\n");
+    return;
+  }
+
+  char line[3U * 32U + 1U];
+  uint16_t n = (length > 32U) ? 32U : length;
+  uint16_t pos = 0;
+  for (uint16_t i = 0; i < n; i++) {
+    pos +=
+        (uint16_t)snprintf(&line[pos], sizeof(line) - pos, "%02X ", frame[i]);
+  }
+  line[pos] = '\0';
+  app_log_info("\nPayload : %s\n", line);
+
+  RAIL_RxPacketDetails_t details;
+  details.timeReceived.timePosition = RAIL_PACKET_TIME_DEFAULT;
+  RAIL_Status_t status =
+      RAIL_GetRxPacketDetails(rail_handle, rx_packet_handle, &details);
+  if (status == RAIL_STATUS_NO_ERROR) {
+    uint32_t up_s = (uint32_t)(get_uptime_ms() / 1000ULL);
+    app_log_info("RX 869 | RSSI: %d dBm | temps: %02lu:%02lu:%02lu\n",
+                 (int)details.rssi, (unsigned long)(up_s / 3600U),
+                 (unsigned long)((up_s % 3600U) / 60U),
+                 (unsigned long)(up_s % 60U));
+  } else {
+    app_log_warning("RSSI illisible (Status: %d)\n", (int)status);
+  }
+#else
+  (void)rail_handle;
+  (void)rx_packet_handle;
+  (void)frame;
+  (void)length;
+#endif
+}
+
+// ------------------------------ RX duty cycle --------------------------------
+static void rx_dc_sleep(RAIL_Handle_t rail_handle) {
+  RAIL_Idle(rail_handle, RAIL_IDLE_ABORT, true); // radio OFF, MCU en EM2
+
+  dc_set_em2_requirement(true);
+  dc_preamble_seen = false;
+  dc_sync_seen = false;
+  dc_rx_done = false;
+  dc_state = DC_SLEEP;
+  dc_arm_timer(RX_DC_SLEEP_MS);
+}
+
+static void rx_dc_wake(RAIL_Handle_t rail_handle) {
+  dc_preamble_seen = false;
+  dc_sync_seen = false;
+  dc_rx_done = false;
+  cyc_pre = false;
+  cyc_sync = false;
+  stat_dc_wakeups++;
+  dc_set_em2_requirement(false);
+
+  dc_state = DC_PREAMBLE_SEARCH;
+  RAIL_Status_t st = RAIL_StartRx(rail_handle, CHANNEL_868, NULL);
+  if (st != RAIL_STATUS_NO_ERROR) {
+    app_log_warning("RAIL_StartRx() result:%d\n", (int)st);
+  }
+  //dc_arm_timer(RX_DC_PREAMBLE_WIN_MS);
+  dc_arm_timer_us(RX_DC_PREAMBLE_WIN_US);
+}
+
+static void rx_dc_process(RAIL_Handle_t rail_handle) {
+  if (dc_state == DC_OFF) {
+    return;
+  }
+
+  // Fin de trame : on traite d'abord le paquet / l'erreur, puis on dort
+  if (dc_rx_done) {
+    if (packet_recieved || rx_error || state != S_IDLE) {
+      return;
+    }
+    rx_dc_sleep(rail_handle);
+    return;
+  }
+
+  // Sync word vu -> on reste allume jusqu'a la fin de trame
+  if ((dc_state == DC_SYNC_SEARCH) && dc_sync_seen) {
+    dc_state = DC_RECEIVING;
+    dc_arm_timer(RX_DC_RX_GUARD_MS);
+    return;
+  }
+
+  switch (dc_state) {
+  case DC_SLEEP:
+    if (dc_timer_expired) {
+      dc_timer_expired = false;
+      rx_dc_wake(rail_handle);
+    }
+    break;
+
+  case DC_PREAMBLE_SEARCH:
+    if (dc_preamble_seen) {
+      stat_dc_preamble_hits++;
+      dc_state = DC_SYNC_SEARCH;
+      dc_arm_timer(RX_DC_SYNC_WIN_MS); // fenetre de recherche du sync
+    } else if (dc_timer_expired) {
+      stat_dc_preamble_miss++;
+      rx_dc_sleep(rail_handle);
+    }
+    break;
+
+  case DC_SYNC_SEARCH:
+    if (dc_timer_expired) {
+      stat_dc_sync_timeouts++;
+      rx_dc_sleep(rail_handle);
+    }
+    break;
+
+  case DC_RECEIVING:
+    if (dc_timer_expired) // garde-fou
+    {
+      rx_dc_sleep(rail_handle);
+    }
+    break;
+
+  default:
+    break;
+  }
+}
+
+// ------------------------------ Changement de mode ---------------------------
+static void apply_mode(RAIL_Handle_t rail_handle, uint8_t new_mode) {
+  dc_set_em2_requirement(false);
+  sl_sleeptimer_stop_timer(&tx_timer);
+  sl_sleeptimer_stop_timer(&dc_timer);
+  dc_state = DC_OFF;
+  cw_phase_on = false;
+  dc_timer_expired = dc_preamble_seen = dc_sync_seen = dc_rx_done = false;
+  rx_preamble_log_pending = rx_sync_log_pending = false;
+  tx_requested = false;
+
+  if (cw_active) {
+    RAIL_StopTxStream(rail_handle);
+    cw_active = false;
+  }
+  RAIL_Idle(rail_handle, RAIL_IDLE_ABORT, true);
+
+  if (!default_power_saved) {
+    default_tx_power = RAIL_GetTxPowerDbm(rail_handle);
+    default_power_saved = true;
+    RAIL_ConfigEvents(
+        rail_handle, RAIL_EVENT_RX_PREAMBLE_DETECT | RAIL_EVENT_RX_SYNC1_DETECT,
+        RAIL_EVENT_RX_PREAMBLE_DETECT | RAIL_EVENT_RX_SYNC1_DETECT);
+  }
+  RAIL_SetTxPowerDbm(rail_handle, default_tx_power);
+
+  packet_recieved = rx_error = tx_error = cal_error = packet_sent = false;
+  state = S_IDLE;
+  last_tx_ms = 0;
+  session_start_ms = get_uptime_ms();
+  stat_tx_ok = 0;
+  stat_tx_erreurs = 0;
+
+ // uint32_t symbol_rate = RAIL_GetSymbolRate(rail_handle);
+ // uint32_t bit_rate = RAIL_GetBitRate(rail_handle);
+ // app_log_info("PHY: symbol rate=%lu sym/s, bit rate=%lu bit/s\n", (unsigned long)symbol_rate, (unsigned long)bit_rate);
+
+  switch (new_mode) {
+  case MODE_RX:
+    stat_rx_paquets_recus = 0;
+    stat_rx_preamble_detect = stat_rx_sync_detect = 0;
+    stat_rx_preamble_lost = stat_rx_timeout = 0;
+    stat_frames_valides = stat_frames_taille_ko = 0;
+    stat_frames_sans_commande = 0;
+    stat_erreurs_sync_bits = stat_erreurs_fifo = stat_erreurs_filtrage = 0;
+    stat_erreurs_abort = stat_erreurs_rx_autres = stat_erreurs_release_rx = 0;
+    stat_dc_wakeups = stat_dc_preamble_hits = 0;
+    stat_dc_preamble_miss = stat_dc_sync_timeouts = 0;
+    stat_cal_demandes = stat_erreurs_calibration = 0;
+    stat_cnt_pre = stat_cnt_pre_sync = stat_cnt_pre_sync_payload = 0;
+    cyc_pre = cyc_sync = false;
+    rx_dc_wake(rail_handle);
+    app_log_info(" MODE RX 869 | canal %u \n", (unsigned)CHANNEL_868);
+    break;
+
+  case MODE_TX:
+    tx_requested = true; // premiere trame immediate
+    sl_sleeptimer_start_periodic_timer_ms(&tx_timer, TX_PERIOD_MS,
+                                          tx_timer_callback, NULL, 0, 0);
+    app_log_info("TX 869\n");
+    break;
+
+  case MODE_CW: {
+    RAIL_SetTxPowerDbm(rail_handle, RAIL_TX_POWER_MAX);
+    // RAIL_Status_t st = RAIL_StartTxStream(rail_handle, CHANNEL_868,
+    // RAIL_STREAM_CARRIER_WAVE);
+    cw_dc_on(rail_handle);
+
+    app_log_info("Porteuse pure 869 Mhz | puissance %d dBm\n",
+                 (int)RAIL_GetTxPowerDbm(rail_handle));
+    break;
+  }
+
+  default:
+    break;
+  }
+}
+
+// ------------------------------ Boucle principale ----------------------------
+void app_process_action(RAIL_Handle_t rail_handle) {
+  RAIL_RxPacketHandle_t rx_packet_handle;
+  RAIL_RxPacketInfo_t packet_info;
+  RAIL_Status_t rail_status = RAIL_STATUS_NO_ERROR;
+
+  if (mode_changed) {
+    mode_changed = false;
+    apply_mode(rail_handle, mode);
+  }
+
+  if (stats_report_due) {
+    stats_report_due = false;
+    print_stats();
+  }
+
+  if (rx_preamble_log_pending) {
+    rx_preamble_log_pending = false;
+    if ((dc_state == DC_PREAMBLE_SEARCH) && !dc_timer_expired) {
+      app_log_info("RX: preambule detecte\n");
+    }
+  }
+  if (rx_sync_log_pending) {
+    rx_sync_log_pending = false;
+    app_log_info("RX: Sync Word 1 detecte, debut du payload\n");
+  }
+
+  if (packet_recieved) {
+    packet_recieved = false;
+    state = S_PACKET_RECEIVED;
+  } else if (packet_sent) {
+    packet_sent = false;
+    state = S_PACKET_SENT;
+  } else if (rx_error) {
+    rx_error = false;
+    state = S_RX_PACKET_ERROR;
+  } else if (tx_error) {
+    tx_error = false;
+    state = S_TX_PACKET_ERROR;
+  } else if (cal_error) {
+    cal_error = false;
+    state = S_CALIBRATION_ERROR;
+  }
+
+  switch (state) {
+  case S_PACKET_RECEIVED:
+    rx_packet_handle = RAIL_GetRxPacketInfo(
+        rail_handle, RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE, &packet_info);
+
+    while (rx_packet_handle != RAIL_RX_PACKET_HANDLE_INVALID) {
+      if (mode == MODE_RX) {
+        uint8_t *start_of_packet = NULL;
+        uint16_t packet_size =
+            unpack_packet(rx_fifo, &packet_info, &start_of_packet);
+
+        if (packet_size > 0 && start_of_packet != NULL) {
+          if (packet_size == FRAME_LEN) {
+            printf_packet(rail_handle, rx_packet_handle, start_of_packet,
+                          packet_size);
+            bool commande_ok =
+                (start_of_packet[0] == 0x4F && start_of_packet[1] == 0xFF &&
+                 start_of_packet[2] == 0xFF && start_of_packet[3] == 0xFB &&
+                 start_of_packet[4] == 0x80 && start_of_packet[5] == 0x24 &&
+                 start_of_packet[6] == 0x22);
+
+            if (commande_ok) {
+              stat_frames_valides++;
+              if (cyc_pre && cyc_sync)
+                stat_cnt_pre_sync_payload++;
+              app_log_info("Allumage LED\n");
+              sl_led_toggle(&sl_led_led0);
+            } else {
+              stat_frames_sans_commande++;
+              app_log_warning("False commande\n");
+            }
+          } else {
+            stat_frames_taille_ko++;
+            app_log_warning(
+                "Paquet ignore : taille invalide (%d au lieu de %d)\n",
+                packet_size, FRAME_LEN);
+          }
+        } else {
+          stat_frames_taille_ko++;
+        }
+      }
+
+      rail_status = RAIL_ReleaseRxPacket(rail_handle, rx_packet_handle);
+      if (rail_status != RAIL_STATUS_NO_ERROR) {
+        stat_erreurs_release_rx++;
+        app_log_warning("RAIL_ReleaseRxPacket() result:%d\n", (int)rail_status);
+      }
+      rx_packet_handle = RAIL_GetRxPacketInfo(
+          rail_handle, RAIL_RX_PACKET_HANDLE_OLDEST_COMPLETE, &packet_info);
+    }
+    state = S_IDLE;
+    break;
+
+  case S_PACKET_SENT: {
+    uint64_t now = get_uptime_ms();
+    uint32_t dt = (last_tx_ms != 0) ? (uint32_t)(now - last_tx_ms) : 0;
+    last_tx_ms = now;
+    app_log_info("TX 869 dt=%lu ms\n", (unsigned long)dt);
+    RAIL_Idle(rail_handle, RAIL_IDLE_ABORT, true); // radio OFF -> EM2
+    sl_led_toggle(&sl_led_led0);
+    state = S_IDLE;
+    break;
+  }
+
+  case S_RX_PACKET_ERROR: {
+    uint64_t ev = last_rx_error_events;
+    if (ev & RAIL_EVENT_RX_FRAME_ERROR)
+      app_log_error("Erreur de trame (Frame Error)\n");
+    if (ev & RAIL_EVENT_RX_FIFO_OVERFLOW)
+      app_log_error("FIFO Overflow\n");
+    if (ev & RAIL_EVENT_RX_ADDRESS_FILTERED)
+      app_log_error("Adresse filtree\n");
+    app_log_error("Radio RX Error, events=0x%08lX%08lX\n",
+                  (unsigned long)(ev >> 32),
+                  (unsigned long)(ev & 0xFFFFFFFFUL));
+    state = S_IDLE;
+    break;
+  }
+
+  case S_TX_PACKET_ERROR:
+    app_log_error("Radio TX Error, events=0x%08lX%08lX\n",
+                  (unsigned long)(last_tx_error_events >> 32),
+                  (unsigned long)(last_tx_error_events & 0xFFFFFFFFUL));
+    state = S_IDLE;
+    break;
+
+  case S_CALIBRATION_ERROR:
+    app_log_error("Radio Calibration Error, RAIL_Calibrate() result:%d\n",
+                  (int)calibration_status);
+    state = S_IDLE;
+    break;
+
+  case S_IDLE:
+    if (tx_requested) {
+      tx_requested = false;
+      if (mode == MODE_TX) {
+        prepare_package(rail_handle, out_packet, FRAME_LEN);
+        rail_status = RAIL_StartTx(rail_handle, CHANNEL_868,
+                                   RAIL_TX_OPTIONS_DEFAULT, NULL);
+        if (rail_status != RAIL_STATUS_NO_ERROR) {
+          app_log_warning("RAIL_StartTx() result:%d\n", (int)rail_status);
+        }
+      }
+    }
+    break;
+
+  default:
+    app_log_error("Etat inattendu:%d\n", (int)state);
+    state = S_IDLE;
+    break;
+  }
+
+  rx_dc_process(rail_handle);
+  cw_dc_process(rail_handle);
+}
+
+// ------------------------------ Evenements RAIL ------------------------------
+void sl_rail_util_on_event(RAIL_Handle_t rail_handle, RAIL_Events_t events) {
+  error_code = events;
+
+  if ((events & RAIL_EVENT_RX_PREAMBLE_DETECT)
+      && (mode == MODE_RX)
+      && (dc_state == DC_PREAMBLE_SEARCH)
+      && !dc_timer_expired) {
+    stat_rx_preamble_detect++;
+    dc_preamble_seen = true;
+    rx_preamble_log_pending = true;
+    if (!cyc_pre) {
+      cyc_pre = true;
+      stat_cnt_pre++;
+    }
+  }
+  if (events & RAIL_EVENT_RX_SYNC1_DETECT) {
+    stat_rx_sync_detect++;
+    dc_sync_seen = true;
+    if (mode == MODE_RX) {
+      rx_sync_log_pending = true;
+    }
+    if (cyc_pre && !cyc_sync) {
+      cyc_sync = true;
+      stat_cnt_pre_sync++;
+    }
+  }
+  if (events & RAIL_EVENT_RX_PREAMBLE_LOST)
+    stat_rx_preamble_lost++;
+  if (events & RAIL_EVENT_RX_TIMEOUT)
+    stat_rx_timeout++;
+
+  if (events & RAIL_EVENTS_RX_COMPLETION) {
+    dc_rx_done = true;
+    if (events & RAIL_EVENT_RX_PACKET_RECEIVED) {
+      stat_rx_paquets_recus++;
+      RAIL_HoldRxPacket(rail_handle);
+      packet_recieved = true;
+    } else {
+      bool connu = false;
+      if (events & RAIL_EVENT_RX_FRAME_ERROR) {
+        stat_erreurs_sync_bits++;
+        connu = true;
+      }
+      if (events & RAIL_EVENT_RX_FIFO_OVERFLOW) {
+        stat_erreurs_fifo++;
+        connu = true;
+      }
+      if (events & RAIL_EVENT_RX_ADDRESS_FILTERED) {
+        stat_erreurs_filtrage++;
+        connu = true;
+      }
+      if (events & RAIL_EVENT_RX_PACKET_ABORTED) {
+        stat_erreurs_abort++;
+        connu = true;
+      }
+      if (!connu)
+        stat_erreurs_rx_autres++;
+      last_rx_error_events = events;
+      rx_error = true;
+    }
+  }
+
+  if (events & RAIL_EVENTS_TX_COMPLETION) {
+    if (events & RAIL_EVENT_TX_PACKET_SENT) {
+      stat_tx_ok++;
+      packet_sent = true;
+    } else {
+      stat_tx_erreurs++;
+      last_tx_error_events = events;
+      tx_error = true;
+    }
+  }
+
+  if (events & RAIL_EVENT_CAL_NEEDED) {
+    stat_cal_demandes++;
+    calibration_status =
+        RAIL_Calibrate(rail_handle, NULL, RAIL_CAL_ALL_PENDING);
+    if (calibration_status != RAIL_STATUS_NO_ERROR) {
+      stat_erreurs_calibration++;
+      cal_error = true;
+    }
+  }
+
+  notify_app();
+}
+
+// ------------------------------ Bouton ---------------------------------------
+void sl_button_on_change(const sl_button_t *handle) {
+  if (handle != &sl_button_btn0 && handle != &sl_button_btn1) {
+    return;
+  }
+  if (sl_button_get_state(handle) == SL_SIMPLE_BUTTON_PRESSED &&
+      !btn_debounce_active) {
+    btn_debounce_active = true;
+    mode = (uint8_t)((mode + 1U) % MODE_COUNT);
+    mode_changed = true;
+
+    sl_status_t status = sl_sleeptimer_start_timer_ms(
+        &btn_timer, BTN_DEBOUNCE_MS, btn_timer_callback, NULL, 0, 0);
+    if (status != SL_STATUS_OK) {
+      btn_debounce_active = false;
+      app_log_error("Button debounce timer start failed: 0x%lX\n",
+                    (unsigned long)status);
+    }
+
+    notify_app();
+  }
+}
+
+void set_up_tx_fifo(RAIL_Handle_t rail_handle) {
+  uint16_t allocated_tx_fifo_size =
+      RAIL_SetTxFifo(rail_handle, tx_fifo, 0, SL_FLEX_RAIL_TX_FIFO_SIZE);
+  app_assert(allocated_tx_fifo_size == SL_FLEX_RAIL_TX_FIFO_SIZE,
+             "RAIL_SetTxFifo() failed to allocate a large enough fifo (%d "
+             "bytes instead of %d bytes)\n",
+             allocated_tx_fifo_size, SL_FLEX_RAIL_TX_FIFO_SIZE);
+}
